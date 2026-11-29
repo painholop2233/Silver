@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import {
   Gauge,
   Clock,
@@ -12,6 +12,7 @@ import {
   DollarSign,
   ArrowLeftRight,
   Activity,
+  ShieldAlert,
 } from 'lucide-react';
 import {
   ForecastFactor,
@@ -21,10 +22,11 @@ import {
   generateHorizonForecasts,
   analyzeRealDxyImpact,
 } from '../data/forecastModelData';
+import { computeIntradaySignalReport } from '../data/intradaySignalEngine';
 import { PricePoint } from '../data/silverData';
 import { CurrencyUnit } from './Header';
 import { InfoButton } from './HelpModal';
-import { RealtimeQuoteResponse } from '../services/marketApi';
+import { RealtimeQuoteResponse, fetchCandles } from '../services/marketApi';
 import { TInvestFutureInstrument } from '../data/tinkoffFuturesData';
 
 interface PredictiveForecastMatrixProps {
@@ -49,6 +51,29 @@ export const PredictiveForecastMatrix: React.FC<PredictiveForecastMatrixProps> =
   const [activeView, setActiveView] = useState<'all' | 'short' | 'long' | 'factors'>('all');
   const [dxyExpectedShiftPct, setDxyExpectedShiftPct] = useState<number>(0);
   const [useLiveDxyTrend, setUseLiveDxyTrend] = useState<boolean>(true);
+  const [candles15m, setCandles15m] = useState<PricePoint[]>([]);
+  const [candles1h, setCandles1h] = useState<PricePoint[]>([]);
+  const [isLoadingIntraday, setIsLoadingIntraday] = useState<boolean>(false);
+
+  const loadIntradayCandles = useCallback(async () => {
+    setIsLoadingIntraday(true);
+    try {
+      const [c15, c1h] = await Promise.all([
+        fetchCandles('15m', selectedInstrument.ticker).catch(() => []),
+        fetchCandles('1h', selectedInstrument.ticker).catch(() => []),
+      ]);
+      if (c15.length > 0) setCandles15m(c15);
+      if (c1h.length > 0) setCandles1h(c1h);
+    } finally {
+      setIsLoadingIntraday(false);
+    }
+  }, [selectedInstrument.ticker]);
+
+  useEffect(() => {
+    loadIntradayCandles();
+    const timer = setInterval(loadIntradayCandles, 60000);
+    return () => clearInterval(timer);
+  }, [loadIntradayCandles]);
 
   // Conversion helper according to active CurrencyUnit
   const formatPrice = (usdOz: number): string => {
@@ -103,6 +128,19 @@ export const PredictiveForecastMatrix: React.FC<PredictiveForecastMatrixProps> =
     return currentPriceUsd > 0 ? currentPriceUsd : 44.73;
   }, [realtimeQuote, selectedInstrument, currentPriceUsd]);
 
+  // Dedicated Intraday Signal Report (DOM OBI + 15m/1h VWAP/RSI/EMA + Fair Value Basis + Macro Pulse + Session + Backtest)
+  const intradayReport = useMemo(
+    () =>
+      computeIntradaySignalReport({
+        selectedInstrument,
+        livePrice: effectiveBasePrice,
+        realtimeQuote,
+        candles15m: candles15m.length >= 10 ? candles15m : prices.slice(-40),
+        candles1h: candles1h.length >= 15 ? candles1h : prices.slice(-80),
+      }),
+    [selectedInstrument, effectiveBasePrice, realtimeQuote, candles15m, candles1h, prices]
+  );
+
   // Real empirical analysis of how DXY affects the active silver contract's real prices
   const dxyAnalysis = useMemo(
     () => analyzeRealDxyImpact(prices, realtimeQuote?.dxyQuote),
@@ -114,15 +152,19 @@ export const PredictiveForecastMatrix: React.FC<PredictiveForecastMatrixProps> =
     ? Number(Math.max(-5, Math.min(5, dxyAnalysis.dxy30dPct * 0.6)).toFixed(2))
     : dxyExpectedShiftPct;
 
-  // Enrich factors dynamically with real DXY & GSR market metrics
+  // Enrich factors dynamically with real DXY, DOM microstructure, US10Y yields, & GSR market metrics
   const effectiveFactors = useMemo(() => {
-    const gsr = prices.length > 0 && currentPriceUsd > 0
-      ? Number((prices[prices.length - 1].goldClose / currentPriceUsd).toFixed(1))
-      : 81.5;
+    const liveGold = realtimeQuote?.macroPulse?.gold?.price;
+    const liveComexAg = realtimeQuote?.macroPulse?.comexSilver?.price;
+    const gsr =
+      liveGold && liveComexAg && liveComexAg > 0
+        ? Number((liveGold / liveComexAg).toFixed(1))
+        : prices.length > 0 && currentPriceUsd > 0 && selectedInstrument.unit === 'USD/oz'
+        ? Number((prices[prices.length - 1].goldClose / currentPriceUsd).toFixed(1))
+        : 81.5;
 
     return factors.map((f) => {
       if (f.id === 'dollar_index_dxy') {
-        // Adjust DXY rawScore if user tests a custom DXY scenario shift
         const scenarioAdjust = useLiveDxyTrend
           ? 0
           : Math.round(-dxyExpectedShiftPct * 12 * (dxyAnalysis.beta <= 0 ? 1 : -1));
@@ -142,15 +184,48 @@ export const PredictiveForecastMatrix: React.FC<PredictiveForecastMatrixProps> =
           ).toFixed(0)}%`,
         };
       }
-      if (f.id === 'cross_asset_gsr' && selectedInstrument.unit === 'USD/oz' && gsr > 20 && gsr < 150) {
+      if (f.id === 'technical_microstructure') {
+        const microRaw = Math.round(intradayReport.dom.score * 0.45 + intradayReport.technicals.techMomentumScore * 0.55);
+        const signal: ForecastFactor['signal'] =
+          microRaw >= 16 ? 'BULLISH' : microRaw <= -16 ? 'BEARISH' : 'NEUTRAL';
         return {
           ...f,
-          currentValueText: `GSR: ${gsr}x (норма 65x–70x)`,
+          rawScore: microRaw,
+          signal,
+          currentValueText: `DOM OBI: ${intradayReport.dom.obiTop3Pct >= 0 ? '+' : ''}${intradayReport.dom.obiTop3Pct}% · VWAP: ${intradayReport.technicals.vwapDeviationPct >= 0 ? '+' : ''}${intradayReport.technicals.vwapDeviationPct}% · RSI1h: ${intradayReport.technicals.rsi1h}`,
+          dataMetric: `Спред ${intradayReport.dom.spreadBps} б.п. · RVOL ${intradayReport.technicals.rvol}x`,
+        };
+      }
+      if (f.id === 'real_yields' && realtimeQuote?.macroPulse?.us10yYield) {
+        const tnx = realtimeQuote.macroPulse.us10yYield;
+        const yieldAdjust = Math.round(-tnx.change1hPct * 15);
+        const score = Math.max(-85, Math.min(85, f.rawScore + yieldAdjust));
+        return {
+          ...f,
+          rawScore: score,
+          signal: (score >= 18 ? 'BULLISH' : score <= -18 ? 'BEARISH' : 'NEUTRAL') as ForecastFactor['signal'],
+          currentValueText: `US 10Y UST: ${tnx.price.toFixed(2)}% (1ч: ${tnx.change1hPct >= 0 ? '+' : ''}${tnx.change1hPct}%) · TIPS: +1.82%`,
+        };
+      }
+      if (f.id === 'cross_asset_gsr' && gsr > 20 && gsr < 150) {
+        return {
+          ...f,
+          currentValueText: `GSR: ${gsr}x (норма 65x–70x · Gold 1ч: ${intradayReport.macro.goldChange1hPct >= 0 ? '+' : ''}${intradayReport.macro.goldChange1hPct}%)`,
         };
       }
       return f;
     });
-  }, [factors, dxyAnalysis, useLiveDxyTrend, dxyExpectedShiftPct, prices, currentPriceUsd, selectedInstrument.unit]);
+  }, [
+    factors,
+    dxyAnalysis,
+    useLiveDxyTrend,
+    dxyExpectedShiftPct,
+    prices,
+    currentPriceUsd,
+    selectedInstrument.unit,
+    intradayReport,
+    realtimeQuote,
+  ]);
 
   // Apply a preset
   const handleApplyPreset = (presetId: string) => {
@@ -188,16 +263,31 @@ export const PredictiveForecastMatrix: React.FC<PredictiveForecastMatrixProps> =
   const dxyWeight = dxyFactor?.weight ?? 20;
   const dxyWeightSharePct = totalWeights > 0 ? Math.round((dxyWeight / totalWeights) * 100) : 0;
 
-  // Generate short-term & long-term forecasts dynamically adapted to selected contract price + DXY weight
+  // Generate short-term (powered by Intraday Signal Engine) & long-term forecasts
   const { shortTerm, mediumLongTerm } = useMemo(
     () =>
-      generateHorizonForecasts(effectiveBasePrice, volatility30d, composite.score, {
-        dxyWeightPct: dxyWeight,
-        totalWeightsPct: totalWeights,
-        beta: dxyAnalysis.beta,
-        dxyExpectedShiftPct: effectiveDxyShiftPct,
-      }),
-    [effectiveBasePrice, volatility30d, composite.score, dxyWeight, totalWeights, dxyAnalysis.beta, effectiveDxyShiftPct]
+      generateHorizonForecasts(
+        effectiveBasePrice,
+        volatility30d,
+        composite.score,
+        {
+          dxyWeightPct: dxyWeight,
+          totalWeightsPct: totalWeights,
+          beta: dxyAnalysis.beta,
+          dxyExpectedShiftPct: effectiveDxyShiftPct,
+        },
+        intradayReport
+      ),
+    [
+      effectiveBasePrice,
+      volatility30d,
+      composite.score,
+      dxyWeight,
+      totalWeights,
+      dxyAnalysis.beta,
+      effectiveDxyShiftPct,
+      intradayReport,
+    ]
   );
 
   return (
@@ -665,31 +755,275 @@ export const PredictiveForecastMatrix: React.FC<PredictiveForecastMatrixProps> =
         </div>
       </div>
 
-      {/* 2. SECTION: SHORT-TERM INTRADAY FORECASTS (1H, 2H, 4H, 1D) */}
+      {/* 2. SECTION: INTRADAY SIGNAL ENGINE COCKPIT & SHORT-TERM FORECASTS (1H, 2H, 4H, 1D) */}
       {(activeView === 'all' || activeView === 'short') && (
         <div className="space-y-4">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <div className="w-7 h-7 rounded-lg bg-cyan-500/10 border border-cyan-500/30 flex items-center justify-center text-cyan-400">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <div className="w-8 h-8 rounded-lg bg-cyan-500/10 border border-cyan-500/30 flex items-center justify-center text-cyan-400 shrink-0">
                 <Clock className="w-4 h-4" />
               </div>
               <div>
                 <h3 className="text-base font-bold text-white flex items-center gap-2">
-                  Краткосрочные Прогнозы (1 Час, 2 Часа, 4 Часа, 1 День)
-                  <InfoButton topicId="predictive_short_term_forecast" title="Справка: расчет интрадей-прогнозов" />
+                  Внутридневной Сигнальный Модуль и Горизонты (1H, 2H, 4H, 1D)
+                  <InfoButton topicId="predictive_short_term_forecast" title="Справка: интрадей движок 1H–1D" />
                 </h3>
-                <p className="text-xs text-slate-400">
-                  Учитывают вес DXY ({dxyWeight}%), внутридневную микроструктуру стакана Т-Банка и волатильность ATR
-                </p>
+                <div className="flex items-center gap-2 flex-wrap text-xs text-slate-400">
+                  <span>{intradayReport.session.label}</span>
+                  <span aria-hidden="true">·</span>
+                  <span>{intradayReport.session.modeLabel}</span>
+                </div>
               </div>
             </div>
 
-            {realtimeQuote?.orderBook && (
-              <span className="hidden sm:inline-flex items-center gap-1.5 text-[11px] font-mono px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                Стакан Т-Банка подключен
-              </span>
+            <button
+              onClick={loadIntradayCandles}
+              disabled={isLoadingIntraday}
+              className="self-start sm:self-auto inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-800 hover:border-slate-700 text-xs font-medium text-slate-300 hover:text-white transition-colors"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isLoadingIntraday ? 'animate-spin text-cyan-400' : 'text-slate-400'}`} />
+              Обновить 15m / 1h свечи
+            </button>
+          </div>
+
+          {/* INTRADAY SIGNAL COCKPIT */}
+          <div className="bg-slate-900/90 border border-slate-800 rounded-2xl p-5 shadow-lg space-y-5">
+            {/* Top Verdict & Confluence Strip */}
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 border-b border-slate-800/80">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2.5 flex-wrap">
+                  <span
+                    className={`text-sm font-extrabold font-mono tracking-tight ${
+                      intradayReport.verdict === 'STRONG_BUY' || intradayReport.verdict === 'BUY'
+                        ? 'text-emerald-400'
+                        : intradayReport.verdict === 'STRONG_SELL' || intradayReport.verdict === 'SELL'
+                        ? 'text-rose-400'
+                        : 'text-amber-300'
+                    }`}
+                  >
+                    {intradayReport.verdictLabel}
+                  </span>
+                  <span className="text-slate-600" aria-hidden="true">·</span>
+                  <span className="text-xs font-mono text-slate-300 tabular-nums">
+                    Интрадей-скор: <strong className="text-white">{intradayReport.compositeScore}/100</strong>
+                  </span>
+                  <span className="text-slate-600" aria-hidden="true">·</span>
+                  <span className="text-xs font-mono text-cyan-300 tabular-nums">
+                    Конфлюенция: {intradayReport.confluenceAligned}/{intradayReport.confluenceTotal}
+                  </span>
+                </div>
+                <p className="text-xs text-slate-400">
+                  {intradayReport.session.description}
+                </p>
+              </div>
+
+              {/* Calibrated Walk-Forward Backtest Readout */}
+              <div className="flex items-center gap-6 shrink-0 bg-slate-950/70 border border-slate-800/80 rounded-xl px-4 py-2.5">
+                <div>
+                  <div className="text-[11px] text-slate-400">Точность 1H (бэктест)</div>
+                  <div className="text-base font-extrabold font-mono text-cyan-400 tabular-nums">
+                    {intradayReport.backtest.hitRate1hPct}%
+                    <span className="text-[11px] font-normal text-slate-400 ml-1">
+                      ({intradayReport.backtest.testedBars} свечей)
+                    </span>
+                  </div>
+                </div>
+                <div className="h-7 w-px bg-slate-800" />
+                <div>
+                  <div className="text-[11px] text-slate-400">Калибровка 2H</div>
+                  <div className="text-base font-extrabold font-mono text-emerald-400 tabular-nums">
+                    {intradayReport.backtest.hitRate2hPct}%
+                  </div>
+                </div>
+                <div className="h-7 w-px bg-slate-800" />
+                <div>
+                  <div className="text-[11px] text-slate-400">Сред. ход 1H</div>
+                  <div className="text-base font-extrabold font-mono text-slate-200 tabular-nums">
+                    {intradayReport.backtest.avgMoveBps} б.п.
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {intradayReport.isNoTradeZone && (
+              <div className="flex items-start gap-2.5 px-3.5 py-2.5 rounded-xl bg-amber-500/5 border border-amber-500/25 text-xs text-amber-200/90">
+                <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <span>
+                  Активен фильтр <strong>No-Trade Zone</strong>: согласовано менее 3 из 5 интрадей-факторов или импульс около нуля. Высокий риск пилы (chop) — размер позиции и уверенность краткосрочных целей снижены.
+                </span>
+              </div>
             )}
+
+            {/* 4 Live Microstructure / Technicals / Basis / Macro Grid */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+              {/* 1. DOM Order Book OBI & Microprice */}
+              <div className="bg-slate-950/75 border border-slate-800/90 rounded-xl p-3.5 space-y-2">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-semibold text-slate-200">DOM Стакан (Т-Банк)</span>
+                  <span
+                    className={`font-mono font-bold tabular-nums ${
+                      intradayReport.dom.obiTop3Pct > 8
+                        ? 'text-emerald-400'
+                        : intradayReport.dom.obiTop3Pct < -8
+                        ? 'text-rose-400'
+                        : 'text-slate-300'
+                    }`}
+                  >
+                    OBI {intradayReport.dom.obiTop3Pct >= 0 ? '+' : ''}
+                    {intradayReport.dom.obiTop3Pct}%
+                  </span>
+                </div>
+                <div className="text-[11px] font-mono space-y-1 text-slate-400 tabular-nums">
+                  <div className="flex justify-between">
+                    <span>Микропрайс:</span>
+                    <span className="text-white font-semibold">{formatDisplayPrice(intradayReport.dom.microprice)}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>Перекос / Спред:</span>
+                    <span className="text-cyan-300">
+                      {intradayReport.dom.micropriceSkewBps >= 0 ? '+' : ''}
+                      {intradayReport.dom.micropriceSkewBps} / {intradayReport.dom.spreadBps} б.п.
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>Стены Bid / Ask:</span>
+                    <span className="text-slate-300">
+                      {intradayReport.dom.bidWallPrice ? intradayReport.dom.bidWallPrice.toFixed(2) : '—'} /{' '}
+                      {intradayReport.dom.askWallPrice ? intradayReport.dom.askWallPrice.toFixed(2) : '—'}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {/* 2. Intraday 15m/1h Technicals & VWAP */}
+              <div className="bg-slate-950/75 border border-slate-800/90 rounded-xl p-3.5 space-y-2">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-semibold text-slate-200">Техника 15m/1h & VWAP</span>
+                  <span
+                    className={`font-mono font-bold tabular-nums ${
+                      intradayReport.technicals.vwapDeviationPct >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                    }`}
+                  >
+                    {intradayReport.technicals.vwapDeviationPct >= 0 ? '+' : ''}
+                    {intradayReport.technicals.vwapDeviationPct}% VWAP
+                  </span>
+                </div>
+                <div className="text-[11px] font-mono space-y-1 text-slate-400 tabular-nums">
+                  <div className="flex justify-between">
+                    <span>Сессион. VWAP:</span>
+                    <span className="text-white font-semibold">
+                      {formatDisplayPrice(intradayReport.technicals.vwap)} ({intradayReport.technicals.vwapZScore}σ)
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>EMA 9/21 (15m / 1h):</span>
+                    <span className="text-cyan-300">
+                      {intradayReport.technicals.emaTrend15m} / {intradayReport.technicals.emaTrend1h}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>RSI15 / RVOL / ATR1h:</span>
+                    <span className="text-slate-300">
+                      {intradayReport.technicals.rsi15m} · {intradayReport.technicals.rvol}x · {intradayReport.technicals.atr1hPct}%
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {/* 3. MOEX <-> COMEX Fair-Value Basis */}
+              <div className="bg-slate-950/75 border border-slate-800/90 rounded-xl p-3.5 space-y-2">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-semibold text-slate-200">Базис MOEX ↔ COMEX</span>
+                  <span
+                    className={`font-mono font-bold tabular-nums ${
+                      intradayReport.fairValue.basisPct <= -0.2
+                        ? 'text-emerald-400'
+                        : intradayReport.fairValue.basisPct >= 0.35
+                        ? 'text-rose-400'
+                        : 'text-slate-300'
+                    }`}
+                  >
+                    {intradayReport.fairValue.basisPct >= 0 ? '+' : ''}
+                    {intradayReport.fairValue.basisPct}%
+                  </span>
+                </div>
+                <div className="text-[11px] font-mono space-y-1 text-slate-400 tabular-nums">
+                  <div className="flex justify-between">
+                    <span>Fair Value:</span>
+                    <span className="text-white font-semibold">
+                      {formatDisplayPrice(intradayReport.fairValue.fairValueNative)}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>Ориентир:</span>
+                    <span className="text-slate-300 truncate ml-2">{intradayReport.fairValue.benchmarkLabel}</span>
+                  </div>
+                  <div className="text-[10px] font-sans text-slate-400 truncate" title={intradayReport.fairValue.interpretation}>
+                    {intradayReport.fairValue.interpretation}
+                  </div>
+                </div>
+              </div>
+
+              {/* 4. Cross-Asset 1H Macro Pulse (DXY · US10Y · Gold) */}
+              <div className="bg-slate-950/75 border border-slate-800/90 rounded-xl p-3.5 space-y-2">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-semibold text-slate-200">Макро 1H Импульс</span>
+                  <span
+                    className={`font-mono font-bold tabular-nums ${
+                      intradayReport.macro.score >= 15
+                        ? 'text-emerald-400'
+                        : intradayReport.macro.score <= -15
+                        ? 'text-rose-400'
+                        : 'text-slate-300'
+                    }`}
+                  >
+                    {intradayReport.macro.alignedCount}/3 тригг.
+                  </span>
+                </div>
+                <div className="text-[11px] font-mono space-y-1 text-slate-400 tabular-nums">
+                  <div className="flex justify-between">
+                    <span>DXY (1H):</span>
+                    <span className={intradayReport.macro.dxyChange1hPct <= 0 ? 'text-emerald-400' : 'text-amber-300'}>
+                      {intradayReport.macro.dxyPrice} ({intradayReport.macro.dxyChange1hPct >= 0 ? '+' : ''}
+                      {intradayReport.macro.dxyChange1hPct}%)
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>US 10Y (^TNX):</span>
+                    <span className={intradayReport.macro.tnxChange1hPct <= 0 ? 'text-emerald-400' : 'text-rose-400'}>
+                      {intradayReport.macro.tnxYield}% ({intradayReport.macro.tnxChange1hPct >= 0 ? '+' : ''}
+                      {intradayReport.macro.tnxChange1hPct}%)
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>Золото (GC=F):</span>
+                    <span className={intradayReport.macro.goldChange1hPct >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
+                      ${intradayReport.macro.goldPrice} ({intradayReport.macro.goldChange1hPct >= 0 ? '+' : ''}
+                      {intradayReport.macro.goldChange1hPct}%)
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Session-Weighted Sub-Signals Strip */}
+            <div className="grid grid-cols-1 sm:grid-cols-5 gap-2 pt-2 border-t border-slate-800/70">
+              {intradayReport.factors.map((f) => (
+                <div key={f.id} className="bg-slate-950/60 border border-slate-800/70 rounded-lg px-2.5 py-2 text-[11px]">
+                  <div className="flex items-center justify-between gap-1 font-mono">
+                    <span className="text-slate-400">Вес {f.weightPct}%</span>
+                    <span
+                      className={`font-bold tabular-nums ${
+                        f.score >= 16 ? 'text-emerald-400' : f.score <= -16 ? 'text-rose-400' : 'text-slate-300'
+                      }`}
+                    >
+                      {f.score > 0 ? `+${f.score}` : f.score}
+                    </span>
+                  </div>
+                  <div className="font-medium text-slate-200 truncate mt-0.5">{f.label}</div>
+                </div>
+              ))}
+            </div>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
@@ -701,17 +1035,18 @@ export const PredictiveForecastMatrix: React.FC<PredictiveForecastMatrixProps> =
                   className="bg-slate-900/90 border border-slate-800 hover:border-slate-700/80 rounded-xl p-4 flex flex-col justify-between transition-all shadow-md group relative overflow-hidden"
                 >
                   <div className="space-y-3">
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-1.5">
-                        <span className="text-xs font-bold font-mono text-cyan-300 px-2 py-0.5 rounded bg-cyan-500/10 border border-cyan-500/20">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="text-xs font-bold font-mono text-cyan-300">
                           {horizon.title}
                         </span>
-                        <span className="text-[10px] text-slate-400 font-mono">
-                          {horizon.durationLabel}
+                        <span className="text-[10px] text-slate-500" aria-hidden="true">·</span>
+                        <span className="text-[10px] text-slate-400 font-mono truncate">
+                          ~{horizon.confidencePct}%
                         </span>
                       </div>
                       <span
-                        className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded border ${
+                        className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded border shrink-0 ${
                           horizon.bias === 'STRONG_BUY' || horizon.bias === 'MODERATE_BUY'
                             ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30'
                             : horizon.bias === 'NEUTRAL_RANGE'
@@ -724,7 +1059,7 @@ export const PredictiveForecastMatrix: React.FC<PredictiveForecastMatrixProps> =
                           : horizon.bias === 'MODERATE_BUY'
                           ? 'BUY ON DIP'
                           : horizon.bias === 'NEUTRAL_RANGE'
-                          ? 'RANGE'
+                          ? 'RANGE / CHOP'
                           : 'SELL'}
                       </span>
                     </div>

@@ -38,6 +38,13 @@ export interface RealtimeQuoteResponse {
     low52w: number;
     timestamp: string;
   };
+  macroPulse?: {
+    dxy?: IntradaySymbolPulse | null;
+    gold?: IntradaySymbolPulse | null;
+    comexSilver?: IntradaySymbolPulse | null;
+    us10yYield?: IntradaySymbolPulse | null;
+    usdRub?: IntradaySymbolPulse | null;
+  };
   orderBook: {
     instrument: string;
     depth: number;
@@ -49,6 +56,15 @@ export interface RealtimeQuoteResponse {
     lastTradePrice?: number;
     closePrice?: number;
   };
+}
+
+export interface IntradaySymbolPulse {
+  symbol: string;
+  price: number;
+  change15mPct: number;
+  change1hPct: number;
+  sessionChangePct: number;
+  marketTime: string;
 }
 
 export interface MoexHistoryResponse {

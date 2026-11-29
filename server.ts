@@ -230,6 +230,88 @@ function lookupDateValue(series: YahooSeriesCache | null, isoDate: string, fallb
   return nearest ?? series.latestPrice ?? fallback;
 }
 
+interface IntradaySymbolPulse {
+  symbol: string;
+  price: number;
+  change15mPct: number;
+  change1hPct: number;
+  sessionChangePct: number;
+  marketTime: string;
+}
+
+const yahooIntradayCache = new Map<string, { timestamp: number; data: IntradaySymbolPulse }>();
+const INTRADAY_PULSE_TTL_MS = 20 * 1000;
+
+async function fetchYahooIntradayPulse(symbol: string): Promise<IntradaySymbolPulse | null> {
+  const cached = yahooIntradayCache.get(symbol);
+  if (cached && Date.now() - cached.timestamp < INTRADAY_PULSE_TTL_MS) {
+    return cached.data;
+  }
+
+  try {
+    const json: any = await makeHttpsRequest(
+      {
+        hostname: 'query1.finance.yahoo.com',
+        path: `/v8/finance/chart/${encodeURIComponent(symbol)}?range=5d&interval=15m`,
+        method: 'GET',
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Argentum-Terminal-Analytics)',
+          Accept: 'application/json',
+        },
+      },
+      undefined,
+      4500
+    );
+
+    const result = json?.chart?.result?.[0];
+    const closesRaw: Array<number | null> = result?.indicators?.quote?.[0]?.close || [];
+    const validCloses = closesRaw.filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0);
+    const meta = result?.meta || {};
+
+    if (!validCloses.length) return cached?.data || null;
+
+    const latest = Number((meta.regularMarketPrice || validCloses[validCloses.length - 1]).toFixed(4));
+    const prev15m = validCloses[Math.max(0, validCloses.length - 2)] || latest;
+    const prev1h = validCloses[Math.max(0, validCloses.length - 5)] || latest;
+    const prevSession = meta.chartPreviousClose || validCloses[Math.max(0, validCloses.length - 26)] || latest;
+
+    const pct = (cur: number, base: number) =>
+      base > 0 ? Number((((cur - base) / base) * 100).toFixed(3)) : 0;
+
+    const entry: IntradaySymbolPulse = {
+      symbol,
+      price: latest,
+      change15mPct: pct(latest, prev15m),
+      change1hPct: pct(latest, prev1h),
+      sessionChangePct: pct(latest, prevSession),
+      marketTime: meta.regularMarketTime
+        ? new Date(meta.regularMarketTime * 1000).toISOString()
+        : new Date().toISOString(),
+    };
+    yahooIntradayCache.set(symbol, { timestamp: Date.now(), data: entry });
+    return entry;
+  } catch {
+    return cached?.data || null;
+  }
+}
+
+async function fetchIntradayCrossAssetPulse() {
+  const [dxy, gold, comexSilver, us10y, usdRub] = await Promise.all([
+    fetchYahooIntradayPulse('DX-Y.NYB'),
+    fetchYahooIntradayPulse('GC=F'),
+    fetchYahooIntradayPulse('SI=F'),
+    fetchYahooIntradayPulse('^TNX'),
+    fetchYahooIntradayPulse('RUB=X'),
+  ]);
+  return {
+    dxy,
+    gold,
+    comexSilver,
+    us10yYield: us10y,
+    usdRub,
+  };
+}
+
 // Fetch live quote from T-Bank Invest API
 // Full list of silver & precious metal futures traded on T-Investments
 const TBANK_INSTRUMENTS = [
@@ -345,19 +427,11 @@ function buildOrderBookSnapshot(
 
 // Fetch live quotes from T-Bank Invest API (with Yahoo SI=F + stale cache resilience)
 async function fetchTinkoffQuotes(requestedTicker: string = 'SVZ6') {
-  const payload = JSON.stringify({
-    instrumentId: TBANK_INSTRUMENTS.map((i) => i.uid),
-  });
-
   const targetInstr =
     TBANK_INSTRUMENTS.find((i) => i.ticker.toUpperCase() === requestedTicker.toUpperCase()) ||
     TBANK_INSTRUMENTS[0];
-  const obPayload = JSON.stringify({
-    instrumentId: targetInstr.uid,
-    depth: 10,
-  });
 
-  const [priceData, orderBook, dxySeries]: [any, any, YahooSeriesCache | null] = await Promise.all([
+  const [priceData, orderBook, dxySeries, macroPulse]: [any, any, YahooSeriesCache | null, any] = await Promise.all([
     callTbankRest(
       '/rest/tinkoff.public.invest.api.contract.v1.MarketDataService/GetLastPrices',
       { instrumentId: TBANK_INSTRUMENTS.map((i) => i.uid) },
@@ -369,6 +443,7 @@ async function fetchTinkoffQuotes(requestedTicker: string = 'SVZ6') {
       6500
     ),
     fetchYahooSeries('DX-Y.NYB'),
+    fetchIntradayCrossAssetPulse(),
   ]);
 
   let quotesMap: Record<string, any> = {};
@@ -491,6 +566,7 @@ async function fetchTinkoffQuotes(requestedTicker: string = 'SVZ6') {
     activeContract: active,
     spotXag: quotesMap['XAG'] || { ticker: 'XAG', price: 44.12, unit: 'USD/oz' },
     dxyQuote,
+    macroPulse,
     orderBook: resolvedOrderBook,
   };
 }

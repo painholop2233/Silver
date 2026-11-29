@@ -1,4 +1,5 @@
 import { PricePoint, calculatePearsonCorrelation } from './silverData';
+import type { IntradaySignalReport } from './intradaySignalEngine';
 
 export interface ForecastFactor {
   id: string;
@@ -507,12 +508,13 @@ export interface DxyForecastOverlay {
   dxyExpectedShiftPct: number; // Scenario / trend % move in DXY (e.g. +2.0% or -2.5%)
 }
 
-// Generate Forecasts for all required Horizons incorporating explicit DXY weight and real beta sensitivity
+// Generate Forecasts for all required Horizons incorporating explicit DXY weight, real beta sensitivity, and live Intraday Signal Engine
 export function generateHorizonForecasts(
   currentLivePriceUsd: number,
   volatility30d: number,
   compositeScore: number,
-  dxyOverlay?: DxyForecastOverlay
+  dxyOverlay?: DxyForecastOverlay,
+  intradayReport?: IntradaySignalReport
 ): {
   shortTerm: HorizonForecast[];
   mediumLongTerm: HorizonForecast[];
@@ -520,8 +522,11 @@ export function generateHorizonForecasts(
   const price = currentLivePriceUsd > 0 ? currentLivePriceUsd : 44.73;
   const volAnnualized = Math.max(0.18, (volatility30d || 26.5) / 100);
 
-  // Normalized score shift: score 50 = neutral (0%), score 100 = strong bull, score 0 = strong bear
-  const sentimentBias = (compositeScore - 50) / 50; // -1.0 to +1.0
+  // Normalized macro score shift: score 50 = neutral (0%), score 100 = strong bull, score 0 = strong bear
+  const macroBias = (compositeScore - 50) / 50; // -1.0 to +1.0
+  const intradayBias = intradayReport
+    ? (intradayReport.compositeScore - 50) / 50
+    : macroBias;
 
   // Direct DXY elasticity overlay scaled by user-chosen DXY weight in model
   const dxyWeightShare =
@@ -531,37 +536,59 @@ export function generateHorizonForecasts(
   const boundedBeta = dxyOverlay ? Math.max(-4.5, Math.min(4.5, dxyOverlay.beta)) : -2.1;
   const dxyExpectedShiftPct = dxyOverlay?.dxyExpectedShiftPct ?? 0;
 
-  // 1. SHORT-TERM HORIZONS: 1H, 2H, 4H, 1D
+  const hasIntradayAtr = intradayReport && intradayReport.technicals.atr1h > 0;
+  const atr1h = hasIntradayAtr ? intradayReport!.technicals.atr1h : price * 0.0055;
+  const sessionVolMult = intradayReport?.session.volatilityMultiplier ?? 1.0;
+
+  // 1. SHORT-TERM HORIZONS: 1H, 2H, 4H, 1D (Driven by Intraday Micro-Engine, not annual deficit)
   const shortTermConfigs = [
     {
       id: '1h',
       title: '1 Час (1H)',
       timeframe: '1 час',
-      durationLabel: 'Интрадей микро-импульс',
+      durationLabel: intradayReport ? intradayReport.session.label.split(' ')[0] : 'Интрадей микро-импульс',
       hours: 1,
-      expectedDriftPct: 0.12 * sentimentBias,
+      biasBlend: intradayBias, // 100% Intraday Engine
+      baseDriftScale: 0.22,
       volHours: 1 / 2016,
-      dxyHorizonScale: 0.04,
-      catalysts: [
-        'Поток рыночных заявок в стакане Т-Банка (DOM imbalance)',
-        'Внутричасовые импульсы фьючерса DXY и EUR/USD',
-        'Ближайшая минутная ликвидность на MOEX',
-      ],
+      dxyHorizonScale: 0.05,
+      confidence: intradayReport ? intradayReport.backtest.calibratedConfidencePct : 74,
+      catalysts: intradayReport
+        ? [
+            `DOM стакан OBI ${intradayReport.dom.obiTop3Pct >= 0 ? '+' : ''}${intradayReport.dom.obiTop3Pct}% · VWAP ${intradayReport.technicals.vwapDeviationPct >= 0 ? '+' : ''}${intradayReport.technicals.vwapDeviationPct}%`,
+            `15m/1h тренд EMA9/21 (${intradayReport.technicals.emaTrend15m}/${intradayReport.technicals.emaTrend1h}) · RSI15 ${intradayReport.technicals.rsi15m}`,
+            intradayReport.session.modeLabel,
+          ]
+        : [
+            'Поток рыночных заявок в стакане Т-Банка (DOM imbalance)',
+            'Внутричасовые импульсы фьючерса DXY и EUR/USD',
+            'Ближайшая минутная ликвидность на MOEX',
+          ],
     },
     {
       id: '2h',
       title: '2 Часа (2H)',
       timeframe: '2 часа',
-      durationLabel: 'Ближайшая торговая сессия',
+      durationLabel: 'Ближайшее окно',
       hours: 2,
-      expectedDriftPct: 0.22 * sentimentBias,
+      biasBlend: intradayBias * 0.9 + macroBias * 0.1,
+      baseDriftScale: 0.36,
       volHours: 2 / 2016,
-      dxyHorizonScale: 0.07,
-      catalysts: [
-        'Реакция котировок на сдвиг Индекса Доллара DXY (DX-Y.NYB)',
-        'Тестирование локального VWAP и уровней Pivot',
-        'Открытие смежных валютных и сырьевых сессий',
-      ],
+      dxyHorizonScale: 0.08,
+      confidence: intradayReport
+        ? Math.min(88, Math.round((intradayReport.backtest.hitRate2hPct + intradayReport.backtest.calibratedConfidencePct) / 2))
+        : 76,
+      catalysts: intradayReport
+        ? [
+            `Базис MOEX↔COMEX: ${intradayReport.fairValue.basisPct >= 0 ? '+' : ''}${intradayReport.fairValue.basisPct}% (${intradayReport.fairValue.interpretation})`,
+            `Импульс DXY ${intradayReport.macro.dxyChange1hPct >= 0 ? '+' : ''}${intradayReport.macro.dxyChange1hPct}% · US10Y ${intradayReport.macro.tnxChange1hPct >= 0 ? '+' : ''}${intradayReport.macro.tnxChange1hPct}%`,
+            `Ориентир возврата VWAP: ${intradayReport.technicals.vwap}`,
+          ]
+        : [
+            'Реакция котировок на сдвиг Индекса Доллара DXY (DX-Y.NYB)',
+            'Тестирование локального VWAP и уровней Pivot',
+            'Открытие смежных валютных и сырьевых сессий',
+          ],
     },
     {
       id: '4h',
@@ -569,14 +596,22 @@ export function generateHorizonForecasts(
       timeframe: '4 часа',
       durationLabel: 'Полусессионный срез',
       hours: 4,
-      expectedDriftPct: 0.40 * sentimentBias,
+      biasBlend: intradayBias * 0.8 + macroBias * 0.2,
+      baseDriftScale: 0.56,
       volHours: 4 / 2016,
-      dxyHorizonScale: 0.12,
-      catalysts: [
-        'Пересечение торговых часов COMEX (Нью-Йорк) и MOEX',
-        'Отработка корреляции ΔSilver / ΔDXY в американскую сессию',
-        'Движение кросс-курса USDRUB и спота XAG/USD',
-      ],
+      dxyHorizonScale: 0.14,
+      confidence: intradayReport ? Math.max(48, intradayReport.backtest.calibratedConfidencePct - 2) : 75,
+      catalysts: intradayReport
+        ? [
+            `Конфлюенция ${intradayReport.confluenceAligned}/${intradayReport.confluenceTotal} сигналов (${intradayReport.verdictLabel})`,
+            `Золото 1H: ${intradayReport.macro.goldChange1hPct >= 0 ? '+' : ''}${intradayReport.macro.goldChange1hPct}% · RVOL: ${intradayReport.technicals.rvol}x`,
+            `Интрадей ATR(1h): ${intradayReport.technicals.atr1h} (${intradayReport.technicals.atr1hPct}%)`,
+          ]
+        : [
+            'Пересечение торговых часов COMEX (Нью-Йорк) и MOEX',
+            'Отработка корреляции ΔSilver / ΔDXY в американскую сессию',
+            'Движение кросс-курса USDRUB и спота XAG/USD',
+          ],
     },
     {
       id: '1d',
@@ -584,39 +619,57 @@ export function generateHorizonForecasts(
       timeframe: '1 день (сессия)',
       durationLabel: 'Итог торговой сессии',
       hours: 8,
-      expectedDriftPct: 0.75 * sentimentBias,
+      biasBlend: intradayBias * 0.55 + macroBias * 0.45,
+      baseDriftScale: 0.92,
       volHours: 1 / 252,
       dxyHorizonScale: 0.22,
+      confidence: intradayReport ? Math.max(52, Math.round((intradayReport.backtest.calibratedConfidencePct + 76) / 2)) : 78,
       catalysts: [
+        'Синтез интрадей-микроструктуры (55%) и суточных факторов + DXY (45%)',
         'Суточная эластичность серебра к закрытию Индекса Доллара DXY',
         'Расчетная цена клиринга вечерней сессии (Settlement Price)',
-        'Суточный баланс притока/оттока по ETF SLV и PSLV',
       ],
     },
   ];
 
   const shortTerm: HorizonForecast[] = shortTermConfigs.map((cfg) => {
-    const sigma = price * volAnnualized * Math.sqrt(cfg.volHours);
+    const atrSigma = atr1h * Math.sqrt(cfg.hours) * sessionVolMult;
+    const annualSigma = price * volAnnualized * Math.sqrt(cfg.volHours);
+    const sigma = cfg.id === '1d' ? annualSigma * 0.6 + atrSigma * 0.4 : atrSigma;
+
     const dxyDirectPct = dxyExpectedShiftPct * boundedBeta * dxyWeightShare * cfg.dxyHorizonScale;
-    const totalDriftPct = cfg.expectedDriftPct + dxyDirectPct;
+    const activeBias = intradayReport?.isNoTradeZone && cfg.id !== '1d' ? cfg.biasBlend * 0.35 : cfg.biasBlend;
+    const totalDriftPct = cfg.baseDriftScale * activeBias + dxyDirectPct;
     const drift = price * (totalDriftPct / 100);
     const base = Number((price + drift).toFixed(2));
     const bull = Number((base + sigma * 1.25).toFixed(2));
-    const bear = Number((Math.max(0.1, base - sigma * 1.25)).toFixed(2));
-    const support = Number((price - sigma * 0.95).toFixed(2));
-    const resistance = Number((price + sigma * 0.95).toFixed(2));
+    const bear = Number(Math.max(0.1, base - sigma * 1.25).toFixed(2));
+
+    // Anchor S1 / R1 to live DOM walls or VWAP bands when within reasonable range
+    let support = Number((price - sigma * 0.95).toFixed(2));
+    let resistance = Number((price + sigma * 0.95).toFixed(2));
+    if (intradayReport && cfg.id === '1h') {
+      if (intradayReport.dom.bidWallPrice && intradayReport.dom.bidWallPrice < price && price - intradayReport.dom.bidWallPrice < sigma * 2.2) {
+        support = Number(intradayReport.dom.bidWallPrice.toFixed(2));
+      }
+      if (intradayReport.dom.askWallPrice && intradayReport.dom.askWallPrice > price && intradayReport.dom.askWallPrice - price < sigma * 2.2) {
+        resistance = Number(intradayReport.dom.askWallPrice.toFixed(2));
+      }
+    }
 
     const expectedPct = Number((((base - price) / price) * 100).toFixed(2));
     const dxyContributionPct = Number(dxyDirectPct.toFixed(2));
     const bullProb = Math.round(
-      Math.min(88, Math.max(12, 50 + sentimentBias * 20 + totalDriftPct * 8))
+      Math.min(86, Math.max(14, 50 + activeBias * 22 + totalDriftPct * 6))
     );
     const bearProb = 100 - bullProb;
 
     let bias: HorizonForecast['bias'] = 'NEUTRAL_RANGE';
-    if (bullProb >= 65) bias = 'STRONG_BUY';
+    if (intradayReport?.isNoTradeZone && cfg.id !== '1d') {
+      bias = 'NEUTRAL_RANGE';
+    } else if (bullProb >= 64) bias = 'STRONG_BUY';
     else if (bullProb >= 55) bias = 'MODERATE_BUY';
-    else if (bullProb <= 35) bias = 'STRONG_SELL';
+    else if (bullProb <= 36) bias = 'STRONG_SELL';
     else if (bullProb <= 45) bias = 'MODERATE_SELL';
 
     return {
@@ -630,7 +683,7 @@ export function generateHorizonForecasts(
       bearTargetUsd: bear,
       expectedChangePct: expectedPct,
       dxyContributionPct,
-      confidencePct: 78,
+      confidencePct: cfg.confidence,
       bullProbabilityPct: bullProb,
       bearProbabilityPct: bearProb,
       supportLevelUsd: support,
@@ -649,7 +702,7 @@ export function generateHorizonForecasts(
       timeframe: '30 дней',
       durationLabel: 'Ближайший месячный цикл',
       yearFraction: 1 / 12,
-      expectedDriftPct: 2.8 * sentimentBias,
+      expectedDriftPct: 2.8 * macroBias,
       dxyHorizonScale: 0.45,
       catalysts: [
         'Месячный импульс Индекса Доллара DXY и риторика FOMC ФРС',
@@ -663,7 +716,7 @@ export function generateHorizonForecasts(
       timeframe: '90 дней',
       durationLabel: 'Квартальный инвестиционный цикл',
       yearFraction: 0.25,
-      expectedDriftPct: 6.5 * sentimentBias,
+      expectedDriftPct: 6.5 * macroBias,
       dxyHorizonScale: 0.72,
       catalysts: [
         'Квартальная траектория доллара США (DXY) с учетом веса в модели',
@@ -677,7 +730,7 @@ export function generateHorizonForecasts(
       timeframe: '180 дней',
       durationLabel: 'Среднесрочный структурный тренд',
       yearFraction: 0.5,
-      expectedDriftPct: 12.0 * sentimentBias,
+      expectedDriftPct: 12.0 * macroBias,
       dxyHorizonScale: 0.9,
       catalysts: [
         'Среднесрочный цикл DXY и реальной доходности US 10Y TIPS',
@@ -691,7 +744,7 @@ export function generateHorizonForecasts(
       timeframe: '365 дней',
       durationLabel: 'Долгосрочный фундаментальный прогноз',
       yearFraction: 1.0,
-      expectedDriftPct: 22.5 * sentimentBias,
+      expectedDriftPct: 22.5 * macroBias,
       dxyHorizonScale: 1.1,
       catalysts: [
         'Глобальный валютный цикл доллара США (DXY) и ставки ФРС',
@@ -715,7 +768,7 @@ export function generateHorizonForecasts(
     const expectedPct = Number((((base - price) / price) * 100).toFixed(1));
     const dxyContributionPct = Number(dxyDirectPct.toFixed(1));
     const bullProb = Math.round(
-      Math.min(92, Math.max(15, 50 + sentimentBias * 24 + totalDriftPct * 0.6))
+      Math.min(92, Math.max(15, 50 + macroBias * 24 + totalDriftPct * 0.6))
     );
     const bearProb = 100 - bullProb;
 

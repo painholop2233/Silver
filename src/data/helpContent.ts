@@ -387,19 +387,19 @@ export const helpTopics: Record<string, HelpTopic> = {
 
   predictive_short_term_forecast: {
     id: 'predictive_short_term_forecast',
-    title: 'Краткосрочные прогнозы (1H, 2H, 4H, 1D)',
+    title: 'Внутридневной сигнальный движок и прогнозы (1H, 2H, 4H, 1D)',
     category: 'Внутридневной трейдинг',
-    source: 'Микроструктура стакана Т-Банка (DOM depth), внутридневной ATR и динамика спота XAG/USD.',
-    sourceUrlName: 'Intraday Drift & Volatility Cone Model',
-    formulaOrMethod: `• Волатильный конус горизонта:
-  σ_t = Price · HV_{30D} · √(Hours / 2016).
-• Дрифт цены:
-  BaseTarget = Price · (1 + Drift% · SentimentBias).
-• Уровни поддержки и сопротивления:
-  S1 = Price - 0.95 · σ_t, R1 = Price + 0.95 · σ_t.
-• Вероятность направления рассчитывается через функцию нормального распределения с учетом перекоса заявок в стакане Т-Банка.`,
-    interpretation: 'Служит ориентиром для внутридневных позиций, выставления стоп-лоссов и тейк-профитов на фьючерсе SVZ6.',
-    updateFrequency: 'Обновляется каждые 12 секунд вместе с тиками Т-Банка.',
+    source: 'Стакан Т-Банка (DOM OBI & Microprice), свечи 15m/1h, базис MOEX↔COMEX, макро-импульс (DXY, ^TNX, GC=F).',
+    sourceUrlName: 'Multi-Signal Intraday Engine & Walk-Forward Calibration',
+    formulaOrMethod: `• Отдельная интрадей-модель для 1H–4H (независимая от годового дефицита):
+  1. Дисбаланс стакана Т-Банка OBI = (BidVol - AskVol) / (BidVol + AskVol) + объемный микропрайс.
+  2. Техника 15m/1h: сессионный VWAP (±σ), тренд EMA 9/21, RSI(14) и RVOL.
+  3. Арбитражный базис MOEX ↔ COMEX (SI=F и SI=F × USD/RUB / 31.1035).
+  4. Кросс-импульс 1H: DXY (DX-Y.NYB), доходность 10Y трежерис США (^TNX) и Золото (GC=F).
+  5. Адаптивные веса торговой сессии (NY/COMEX, Лондон, MOEX Вечер, Азия) и фильтр No-Trade Zone (< 3/5 сигналов).
+• Точность (Confidence %) калибруется в реальном времени по walk-forward бэктесту последних часовых свечей, а ширина коридора σ использует реальный ATR(1h).`,
+    interpretation: 'Фильтр No-Trade Zone предупреждает о боковом шуме при расхождении индикаторов, а S1/R1 на 1H привязываются к реальным крупным лимитным стенам в стакане Т-Банка.',
+    updateFrequency: 'Котировки и стакан каждые 12 секунд; свечи 15m/1h и бэктест каждую минуту.',
   },
 
   predictive_long_term_forecast: {

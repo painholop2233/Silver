@@ -44,6 +44,44 @@ export interface RealtimeQuoteResponse {
     comexSilver?: IntradaySymbolPulse | null;
     us10yYield?: IntradaySymbolPulse | null;
     usdRub?: IntradaySymbolPulse | null;
+    eurUsd?: IntradaySymbolPulse | null;
+    cnhUsd?: IntradaySymbolPulse | null;
+  };
+  tradeFlow?: {
+    isLiveTape: boolean;
+    tradesCount: number;
+    buyVolume: number;
+    sellVolume: number;
+    cvd: number;
+    cvdRatioPct: number;
+    absorptionDetected: boolean;
+    absorptionLabel: string;
+    lastTrades: Array<{
+      price: number;
+      quantity: number;
+      direction: 'BUY' | 'SELL';
+      time: string;
+    }>;
+  };
+  ofi?: {
+    ofiScore: number;
+    ofiRaw: number;
+    wallSurvivalPct: number;
+    spoofRisk: boolean;
+    samplesCount: number;
+  };
+  moexPositioning?: {
+    isLiveOi: boolean;
+    hasLiveFutoi: boolean;
+    openInterest: number;
+    oiDeltaPct: number;
+    volToday: number;
+    settlePrice: number | null;
+    retailNet: number;
+    institutionalNet: number;
+    retailLongPct: number;
+    institutionalLongPct: number;
+    source: string;
   };
   orderBook: {
     instrument: string;
@@ -61,6 +99,8 @@ export interface RealtimeQuoteResponse {
 export interface IntradaySymbolPulse {
   symbol: string;
   price: number;
+  change1mPct?: number;
+  change3mPct?: number;
   change15mPct: number;
   change1hPct: number;
   sessionChangePct: number;
@@ -95,7 +135,7 @@ export interface MoexHistoryResponse {
   }>;
 }
 
-export type CandleInterval = '5m' | '15m' | '1h' | '4h' | '1d';
+export type CandleInterval = '1m' | '5m' | '15m' | '1h' | '4h' | '1d';
 
 export async function fetchCandles(timeframe: CandleInterval, ticker?: string): Promise<PricePoint[]> {
   const url = ticker
@@ -116,7 +156,17 @@ export async function fetchCandles(timeframe: CandleInterval, ticker?: string): 
 
   data.candles.forEach((c: any, idx: number) => {
     const timestamp = c.date.includes('.')
-      ? Date.now() - (data.candles.length - idx) * (timeframe === '5m' ? 300000 : timeframe === '15m' ? 900000 : timeframe === '1h' ? 3600000 : 14400000)
+      ? Date.now() -
+        (data.candles.length - idx) *
+          (timeframe === '1m'
+            ? 60000
+            : timeframe === '5m'
+            ? 300000
+            : timeframe === '15m'
+            ? 900000
+            : timeframe === '1h'
+            ? 3600000
+            : 14400000)
       : new Date(c.date).getTime();
 
     let rollingCorr30d = -0.68;

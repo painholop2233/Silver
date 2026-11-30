@@ -387,19 +387,21 @@ export const helpTopics: Record<string, HelpTopic> = {
 
   predictive_short_term_forecast: {
     id: 'predictive_short_term_forecast',
-    title: 'Внутридневной сигнальный движок и прогнозы (1H, 2H, 4H, 1D)',
-    category: 'Внутридневной трейдинг',
-    source: 'Стакан Т-Банка (DOM OBI & Microprice), свечи 15m/1h, базис MOEX↔COMEX, макро-импульс (DXY, ^TNX, GC=F).',
-    sourceUrlName: 'Multi-Signal Intraday Engine & Walk-Forward Calibration',
-    formulaOrMethod: `• Отдельная интрадей-модель для 1H–4H (независимая от годового дефицита):
-  1. Дисбаланс стакана Т-Банка OBI = (BidVol - AskVol) / (BidVol + AskVol) + объемный микропрайс.
-  2. Техника 15m/1h: сессионный VWAP (±σ), тренд EMA 9/21, RSI(14) и RVOL.
-  3. Арбитражный базис MOEX ↔ COMEX (SI=F и SI=F × USD/RUB / 31.1035).
-  4. Кросс-импульс 1H: DXY (DX-Y.NYB), доходность 10Y трежерис США (^TNX) и Золото (GC=F).
-  5. Адаптивные веса торговой сессии (NY/COMEX, Лондон, MOEX Вечер, Азия) и фильтр No-Trade Zone (< 3/5 сигналов).
-• Точность (Confidence %) калибруется в реальном времени по walk-forward бэктесту последних часовых свечей, а ширина коридора σ использует реальный ATR(1h).`,
-    interpretation: 'Фильтр No-Trade Zone предупреждает о боковом шуме при расхождении индикаторов, а S1/R1 на 1H привязываются к реальным крупным лимитным стенам в стакане Т-Банка.',
-    updateFrequency: 'Котировки и стакан каждые 12 секунд; свечи 15m/1h и бэктест каждую минуту.',
+    title: 'Скальпинг-движок и внутридневные прогнозы (1H, 2H, 4H, 1D)',
+    category: 'Внутридневной трейдинг и скальпинг',
+    source: 'Лента сделок Т-Банка (GetLastTrades CVD), стакан DOM (OBI + OFI), свечи 1m/5m/15m/1h, MOEX ISS FORTS (OI + FUTOI), 1m Lead-Lag (SI=F, EUR/USD, USD/CNH, DXY, ^TNX, GC=F).',
+    sourceUrlName: '7-Factor Intraday & Scalping Engine (Net Edge)',
+    formulaOrMethod: `• 7 независимых интрадей-модулей (раздельная сессионная модель для 1H–4H и скальпинга):
+  1. Стакан Т-Банка (OBI + OFI): дисбаланс глубины, микропрайс, Order Flow Imbalance по 20 последним снимкам, выживаемость стенок (Wall Survival %) и детектор спуфинга.
+  2. Лента сделок (GetLastTrades + CVD): агрессия покупателей/продавцов (Cumulative Volume Delta) и детектор поглощения лимитными заявками (Absorption).
+  3. Техника 5m/15m/1h + VWAP & Squeeze: наклон сессионного VWAP, сжатие Боллинджера/Кельтнера (5m BB/KC Squeeze), EMA 9/21, RSI(14), RVOL и уровни ликвидности PDH/PDL/PDC/Клиринг.
+  4. Арбитраж базиса MOEX ↔ COMEX (SI=F и SI=F × USD/RUB / 31.1035).
+  5. 1m Lead-Lag & Макро: опережающие 1-минутные импульсы COMEX SI=F, EUR/USD, USD/CNH + часовой фон DXY, ^TNX и Золота (GC=F).
+  6. MOEX Открытый интерес (OPENPOSITION) и FUTOI (позиции физиков FIZ vs юрлиц YUR).
+  7. Фильтр клиринга MOEX (14:00, 18:50 MSK) и макро-событий США (Event Lockout).
+• Калькулятор исполнения (Net Edge): считает Entry, Stop-Loss (за стеной стакана / 1.15×ATR5m), TP1 (1.5R), TP2 (2.5R), трение (спред + 0.04% комиссий) и допускает сделку при Edge/Cost >= 2.0x.`,
+    interpretation: 'Режим «Скальпинг 3с» ускоряет опрос стакана, OFI и ленты сделок до 3 секунд. Event Lockout и No-Trade Zone (< 4/7 факторов или Edge/Cost < 2.0x) защищают от шума, проскальзывания и клиринговых раздвижек спреда.',
+    updateFrequency: 'Режим 3с (скальпинг) или 12с (обычный); свечи 5m/15m/1h каждые 15–60с; MOEX OI/FUTOI каждые 30с.',
   },
 
   predictive_long_term_forecast: {

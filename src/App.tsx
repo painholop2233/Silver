@@ -163,6 +163,7 @@ export default function App() {
                 currencyUnit={currencyUnit}
                 realtimeQuote={realtimeQuote}
                 selectedInstrument={selectedInstrument}
+                onRefreshLive={refreshQuote}
               />
             </div>
           )}

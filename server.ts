@@ -233,6 +233,8 @@ function lookupDateValue(series: YahooSeriesCache | null, isoDate: string, fallb
 interface IntradaySymbolPulse {
   symbol: string;
   price: number;
+  change1mPct: number;
+  change3mPct: number;
   change15mPct: number;
   change1hPct: number;
   sessionChangePct: number;
@@ -240,7 +242,7 @@ interface IntradaySymbolPulse {
 }
 
 const yahooIntradayCache = new Map<string, { timestamp: number; data: IntradaySymbolPulse }>();
-const INTRADAY_PULSE_TTL_MS = 20 * 1000;
+const INTRADAY_PULSE_TTL_MS = 8 * 1000;
 
 async function fetchYahooIntradayPulse(symbol: string): Promise<IntradaySymbolPulse | null> {
   const cached = yahooIntradayCache.get(symbol);
@@ -249,10 +251,11 @@ async function fetchYahooIntradayPulse(symbol: string): Promise<IntradaySymbolPu
   }
 
   try {
-    const json: any = await makeHttpsRequest(
+    // Prefer 1m bars for scalping lead-lag; fall back to 5d/15m if 1m bars are sparse (weekends/holidays)
+    let json: any = await makeHttpsRequest(
       {
         hostname: 'query1.finance.yahoo.com',
-        path: `/v8/finance/chart/${encodeURIComponent(symbol)}?range=5d&interval=15m`,
+        path: `/v8/finance/chart/${encodeURIComponent(symbol)}?range=1d&interval=1m`,
         method: 'GET',
         headers: {
           'User-Agent': 'Mozilla/5.0 (Argentum-Terminal-Analytics)',
@@ -260,20 +263,43 @@ async function fetchYahooIntradayPulse(symbol: string): Promise<IntradaySymbolPu
         },
       },
       undefined,
-      4500
-    );
+      4000
+    ).catch(() => null);
 
-    const result = json?.chart?.result?.[0];
-    const closesRaw: Array<number | null> = result?.indicators?.quote?.[0]?.close || [];
-    const validCloses = closesRaw.filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0);
+    let result = json?.chart?.result?.[0];
+    let closesRaw: Array<number | null> = result?.indicators?.quote?.[0]?.close || [];
+    let validCloses = closesRaw.filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0);
+    let isOneMin = validCloses.length >= 16;
+
+    if (!isOneMin) {
+      json = await makeHttpsRequest(
+        {
+          hostname: 'query1.finance.yahoo.com',
+          path: `/v8/finance/chart/${encodeURIComponent(symbol)}?range=5d&interval=15m`,
+          method: 'GET',
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Argentum-Terminal-Analytics)',
+            Accept: 'application/json',
+          },
+        },
+        undefined,
+        4000
+      );
+      result = json?.chart?.result?.[0];
+      closesRaw = result?.indicators?.quote?.[0]?.close || [];
+      validCloses = closesRaw.filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0);
+    }
+
     const meta = result?.meta || {};
-
     if (!validCloses.length) return cached?.data || null;
 
     const latest = Number((meta.regularMarketPrice || validCloses[validCloses.length - 1]).toFixed(4));
-    const prev15m = validCloses[Math.max(0, validCloses.length - 2)] || latest;
-    const prev1h = validCloses[Math.max(0, validCloses.length - 5)] || latest;
-    const prevSession = meta.chartPreviousClose || validCloses[Math.max(0, validCloses.length - 26)] || latest;
+    const idx = validCloses.length - 1;
+    const prev1m = isOneMin ? validCloses[Math.max(0, idx - 1)] : latest;
+    const prev3m = isOneMin ? validCloses[Math.max(0, idx - 3)] : validCloses[Math.max(0, idx - 1)];
+    const prev15m = isOneMin ? validCloses[Math.max(0, idx - 15)] : validCloses[Math.max(0, idx - 1)];
+    const prev1h = isOneMin ? validCloses[Math.max(0, idx - 60)] : validCloses[Math.max(0, idx - 4)];
+    const prevSession = meta.chartPreviousClose || validCloses[0] || latest;
 
     const pct = (cur: number, base: number) =>
       base > 0 ? Number((((cur - base) / base) * 100).toFixed(3)) : 0;
@@ -281,6 +307,8 @@ async function fetchYahooIntradayPulse(symbol: string): Promise<IntradaySymbolPu
     const entry: IntradaySymbolPulse = {
       symbol,
       price: latest,
+      change1mPct: pct(latest, prev1m),
+      change3mPct: pct(latest, prev3m),
       change15mPct: pct(latest, prev15m),
       change1hPct: pct(latest, prev1h),
       sessionChangePct: pct(latest, prevSession),
@@ -296,12 +324,14 @@ async function fetchYahooIntradayPulse(symbol: string): Promise<IntradaySymbolPu
 }
 
 async function fetchIntradayCrossAssetPulse() {
-  const [dxy, gold, comexSilver, us10y, usdRub] = await Promise.all([
+  const [dxy, gold, comexSilver, us10y, usdRub, eurUsd, cnhUsd] = await Promise.all([
     fetchYahooIntradayPulse('DX-Y.NYB'),
     fetchYahooIntradayPulse('GC=F'),
     fetchYahooIntradayPulse('SI=F'),
     fetchYahooIntradayPulse('^TNX'),
     fetchYahooIntradayPulse('RUB=X'),
+    fetchYahooIntradayPulse('EURUSD=X'),
+    fetchYahooIntradayPulse('CNH=X'),
   ]);
   return {
     dxy,
@@ -309,6 +339,8 @@ async function fetchIntradayCrossAssetPulse() {
     comexSilver,
     us10yYield: us10y,
     usdRub,
+    eurUsd,
+    cnhUsd,
   };
 }
 
@@ -425,13 +457,314 @@ function buildOrderBookSnapshot(
   };
 }
 
+const orderBookHistoryMap = new Map<
+  string,
+  Array<{
+    timestamp: number;
+    bestBid: number;
+    bestBidQty: number;
+    bestAsk: number;
+    bestAskQty: number;
+    topBidWallQty: number;
+    topAskWallQty: number;
+  }>
+>();
+
+function computeOrderFlowImbalance(ticker: string, ob: any) {
+  const bids: Array<{ price: number; quantity: number }> = ob?.bids || [];
+  const asks: Array<{ price: number; quantity: number }> = ob?.asks || [];
+  const bestBid = bids[0]?.price || 0;
+  const bestBidQty = bids[0]?.quantity || 0;
+  const bestAsk = asks[0]?.price || 0;
+  const bestAskQty = asks[0]?.quantity || 0;
+  const topBidWallQty = bids.length ? Math.max(...bids.map((b) => b.quantity || 0)) : 0;
+  const topAskWallQty = asks.length ? Math.max(...asks.map((a) => a.quantity || 0)) : 0;
+
+  const history = orderBookHistoryMap.get(ticker) || [];
+  const prev = history[history.length - 1];
+  const now = Date.now();
+
+  if (!prev || now - prev.timestamp >= 1200) {
+    history.push({ timestamp: now, bestBid, bestBidQty, bestAsk, bestAskQty, topBidWallQty, topAskWallQty });
+    if (history.length > 20) history.shift();
+    orderBookHistoryMap.set(ticker, history);
+  }
+
+  let ofiSum = 0;
+  let depthNorm = 0;
+  let wallFlashes = 0;
+  for (let i = 1; i < history.length; i++) {
+    const a = history[i - 1];
+    const b = history[i];
+    const dBid = b.bestBid > a.bestBid ? b.bestBidQty : b.bestBid === a.bestBid ? b.bestBidQty - a.bestBidQty : -a.bestBidQty;
+    const dAsk = b.bestAsk < a.bestAsk ? b.bestAskQty : b.bestAsk === a.bestAsk ? b.bestAskQty - a.bestAskQty : -a.bestAskQty;
+    ofiSum += dBid - dAsk;
+    depthNorm += Math.max(1, (b.bestBidQty + b.bestAskQty) / 2);
+
+    const bidWallDrop = a.topBidWallQty > 0 && b.topBidWallQty < a.topBidWallQty * 0.45 && b.bestBid >= a.bestBid;
+    const askWallDrop = a.topAskWallQty > 0 && b.topAskWallQty < a.topAskWallQty * 0.45 && b.bestAsk <= a.bestAsk;
+    if (bidWallDrop || askWallDrop) wallFlashes++;
+  }
+
+  const samplesCount = history.length;
+  const ofiRatio = samplesCount >= 2 && depthNorm > 0 ? ofiSum / depthNorm : 0;
+  const ofiScore = Math.max(-95, Math.min(95, Math.round(ofiRatio * 85)));
+  const wallSurvivalPct = samplesCount >= 2 ? Math.max(35, Math.round((1 - wallFlashes / (samplesCount - 1)) * 100)) : 82;
+
+  return {
+    ofiScore,
+    ofiRaw: Math.round(ofiSum),
+    wallSurvivalPct,
+    spoofRisk: wallFlashes >= 2,
+    samplesCount,
+  };
+}
+
+const tradeFlowCache = new Map<string, { timestamp: number; data: any }>();
+
+async function fetchTinkoffLastTrades(uid: string, ticker: string, fallbackPrice: number) {
+  const cached = tradeFlowCache.get(ticker);
+  if (cached && Date.now() - cached.timestamp < 5000) {
+    return cached.data;
+  }
+
+  const res: any = await callTbankRest(
+    '/rest/tinkoff.public.invest.api.contract.v1.MarketDataService/GetLastTrades',
+    {
+      instrumentId: uid,
+      from: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
+      to: new Date().toISOString(),
+    },
+    5500
+  );
+
+  const rawTrades: any[] = res?.trades || [];
+  if (rawTrades.length > 0) {
+    let buyVolume = 0;
+    let sellVolume = 0;
+    const recent = rawTrades.slice(-60);
+    for (const t of rawTrades) {
+      const qty = parseInt(t.quantity, 10) || 1;
+      if (t.direction === 'TRADE_DIRECTION_BUY') buyVolume += qty;
+      else if (t.direction === 'TRADE_DIRECTION_SELL') sellVolume += qty;
+    }
+    const total = buyVolume + sellVolume;
+    const cvd = buyVolume - sellVolume;
+    const cvdRatioPct = total > 0 ? Number(((cvd / total) * 100).toFixed(1)) : 0;
+
+    const firstPx = quotationToFloat(recent[0]?.price) || fallbackPrice;
+    const lastPx = quotationToFloat(recent[recent.length - 1]?.price) || fallbackPrice;
+    const priceDiffPct = firstPx > 0 ? ((lastPx - firstPx) / firstPx) * 100 : 0;
+
+    let absorptionLabel = 'Сбалансированный поток лент';
+    let absorptionDetected = false;
+    if (cvdRatioPct <= -18 && priceDiffPct >= -0.04) {
+      absorptionDetected = true;
+      absorptionLabel = 'Абсорбция продаж (лимитный Bid удерживает цену)';
+    } else if (cvdRatioPct >= 18 && priceDiffPct <= 0.04) {
+      absorptionDetected = true;
+      absorptionLabel = 'Абсорбция покупок (крупный Ask сдерживает рост)';
+    }
+
+    const lastTrades = rawTrades
+      .slice(-12)
+      .reverse()
+      .map((t) => ({
+        price: quotationToFloat(t.price),
+        quantity: parseInt(t.quantity, 10) || 1,
+        direction: t.direction === 'TRADE_DIRECTION_BUY' ? 'BUY' : 'SELL',
+        time: t.time,
+      }));
+
+    const data = {
+      isLiveTape: true,
+      tradesCount: rawTrades.length,
+      buyVolume,
+      sellVolume,
+      cvd,
+      cvdRatioPct,
+      absorptionDetected,
+      absorptionLabel,
+      lastTrades,
+    };
+    tradeFlowCache.set(ticker, { timestamp: Date.now(), data });
+    return data;
+  }
+
+  return (
+    cached?.data || {
+      isLiveTape: false,
+      tradesCount: 0,
+      buyVolume: 0,
+      sellVolume: 0,
+      cvd: 0,
+      cvdRatioPct: 0,
+      absorptionDetected: false,
+      absorptionLabel: 'Лента сделок MOEX временно неактивна (вне сессии)',
+      lastTrades: [],
+    }
+  );
+}
+
+const moexPositioningCache = new Map<string, { timestamp: number; data: any }>();
+
+async function fetchMoexOpenInterestAndFutoi(ticker: string) {
+  const cached = moexPositioningCache.get(ticker);
+  if (cached && Date.now() - cached.timestamp < 60 * 1000) {
+    return cached.data;
+  }
+
+  const moexSec = ticker === 'SLVRUB_TOM' || ticker === 'XAG' ? 'SVZ6' : ticker;
+  const futoiPrefix = ticker.startsWith('S2') || ticker.startsWith('SLVRUB') ? 'slvrubf' : 'sv';
+  const tillDate = new Date(Date.now() - 14 * 86400_000).toISOString().slice(0, 10);
+  const fromDate = new Date(Date.now() - 21 * 86400_000).toISOString().slice(0, 10);
+
+  try {
+    const [mdJson, futoiJson]: [any, any] = await Promise.all([
+      makeHttpsRequest(
+        {
+          hostname: 'iss.moex.com',
+          path: `/iss/engines/futures/markets/forts/boards/RFUD/securities/${encodeURIComponent(moexSec)}.json?iss.only=marketdata,securities`,
+          method: 'GET',
+          headers: { 'User-Agent': 'Mozilla/5.0 (Argentum-Terminal-Analytics)', Accept: 'application/json' },
+        },
+        undefined,
+        3500
+      ).catch(() => null),
+      makeHttpsRequest(
+        {
+          hostname: 'iss.moex.com',
+          path: `/iss/analyticalproducts/futoi/securities/${encodeURIComponent(futoiPrefix)}.json?from=${fromDate}&till=${tillDate}&latest=1`,
+          method: 'GET',
+          headers: { 'User-Agent': 'Mozilla/5.0 (Argentum-Terminal-Analytics)', Accept: 'application/json' },
+        },
+        undefined,
+        3500
+      ).catch(() => null),
+    ]);
+
+    let openInterest = cached?.data?.openInterest || 0;
+    let oiChange = 0;
+    let settlePrice: number | null = cached?.data?.settlePrice || null;
+    let volToday = cached?.data?.volToday || 0;
+    let isLiveOi = false;
+
+    const mdCols: string[] = mdJson?.marketdata?.columns || [];
+    const mdRow: any[] = mdJson?.marketdata?.data?.[0] || [];
+    if (mdCols.length && mdRow.length) {
+      const oiIdx = mdCols.indexOf('OPENPOSITION');
+      const oiChangeIdx = mdCols.indexOf('OICHANGE');
+      const volIdx = mdCols.indexOf('VOLTODAY');
+      const mdSettleIdx = mdCols.indexOf('SETTLEPRICE');
+      if (oiIdx >= 0 && typeof mdRow[oiIdx] === 'number' && mdRow[oiIdx] > 0) {
+        openInterest = Math.round(mdRow[oiIdx]);
+        isLiveOi = true;
+      }
+      if (oiChangeIdx >= 0 && typeof mdRow[oiChangeIdx] === 'number') {
+        oiChange = Math.round(mdRow[oiChangeIdx]);
+      }
+      if (volIdx >= 0 && typeof mdRow[volIdx] === 'number') {
+        volToday = Math.round(mdRow[volIdx]);
+      }
+      if (mdSettleIdx >= 0 && typeof mdRow[mdSettleIdx] === 'number' && mdRow[mdSettleIdx] > 0) {
+        settlePrice = Number(mdRow[mdSettleIdx].toFixed(2));
+      }
+    }
+
+    const secCols: string[] = mdJson?.securities?.columns || [];
+    const secRow: any[] = mdJson?.securities?.data?.[0] || [];
+    if (secCols.length && secRow.length && settlePrice === null) {
+      const spIdx = secCols.indexOf('PREVSETTLEPRICE');
+      if (spIdx >= 0 && typeof secRow[spIdx] === 'number' && secRow[spIdx] > 0) {
+        settlePrice = Number(secRow[spIdx].toFixed(2));
+      }
+    }
+
+    let retailNet = cached?.data?.retailNet || 0;
+    let institutionalNet = cached?.data?.institutionalNet || 0;
+    let retailLongPct = cached?.data?.retailLongPct || 50;
+    let institutionalLongPct = cached?.data?.institutionalLongPct || 50;
+    let hasLiveFutoi = false;
+
+    const fCols: string[] = futoiJson?.futoi?.columns || [];
+    const fRows: any[][] = futoiJson?.futoi?.data || [];
+    if (fCols.includes('clgroup') && fRows.length > 0) {
+      const groupIdx = fCols.indexOf('clgroup');
+      const posIdx = fCols.indexOf('pos');
+      const longIdx = fCols.indexOf('pos_long');
+      const shortIdx = fCols.indexOf('pos_short');
+      // MOEX FUTOI returns newest records first
+      const latestFiz = fRows.find((r) => r[groupIdx] === 'FIZ');
+      const latestYur = fRows.find((r) => r[groupIdx] === 'YUR');
+      if (latestFiz && posIdx >= 0) {
+        retailNet = Math.round(Number(latestFiz[posIdx]) || 0);
+        const l = Math.abs(Number(latestFiz[longIdx]) || 0);
+        const s = Math.abs(Number(latestFiz[shortIdx]) || 0);
+        if (l + s > 0) retailLongPct = Math.round((l / (l + s)) * 100);
+        hasLiveFutoi = true;
+      }
+      if (latestYur && posIdx >= 0) {
+        institutionalNet = Math.round(Number(latestYur[posIdx]) || 0);
+        const l = Math.abs(Number(latestYur[longIdx]) || 0);
+        const s = Math.abs(Number(latestYur[shortIdx]) || 0);
+        if (l + s > 0) institutionalLongPct = Math.round((l / (l + s)) * 100);
+        hasLiveFutoi = true;
+      }
+    }
+
+    const oiDeltaPct =
+      openInterest > 0 && oiChange !== 0
+        ? Number(((oiChange / Math.max(1, openInterest - oiChange)) * 100).toFixed(2))
+        : 0;
+
+    const data = {
+      isLiveOi,
+      hasLiveFutoi,
+      openInterest,
+      oiDeltaPct,
+      volToday,
+      settlePrice,
+      retailNet,
+      institutionalNet,
+      retailLongPct,
+      institutionalLongPct,
+      source: isLiveOi || hasLiveFutoi ? 'MOEX ISS FORTS & FUTOI (Live)' : 'MOEX ISS (Offline)',
+    };
+    moexPositioningCache.set(ticker, { timestamp: Date.now(), data });
+    return data;
+  } catch {
+    return (
+      cached?.data || {
+        isLiveOi: false,
+        hasLiveFutoi: false,
+        openInterest: 0,
+        oiDeltaPct: 0,
+        volToday: 0,
+        settlePrice: null,
+        retailNet: 0,
+        institutionalNet: 0,
+        retailLongPct: 50,
+        institutionalLongPct: 50,
+        source: 'MOEX ISS (Offline)',
+      }
+    );
+  }
+}
+
 // Fetch live quotes from T-Bank Invest API (with Yahoo SI=F + stale cache resilience)
 async function fetchTinkoffQuotes(requestedTicker: string = 'SVZ6') {
   const targetInstr =
     TBANK_INSTRUMENTS.find((i) => i.ticker.toUpperCase() === requestedTicker.toUpperCase()) ||
     TBANK_INSTRUMENTS[0];
 
-  const [priceData, orderBook, dxySeries, macroPulse]: [any, any, YahooSeriesCache | null, any] = await Promise.all([
+  const [priceData, orderBook, dxySeries, macroPulse, tradeFlowInitial, moexPositioning]: [
+    any,
+    any,
+    YahooSeriesCache | null,
+    any,
+    any,
+    any
+  ] = await Promise.all([
     callTbankRest(
       '/rest/tinkoff.public.invest.api.contract.v1.MarketDataService/GetLastPrices',
       { instrumentId: TBANK_INSTRUMENTS.map((i) => i.uid) },
@@ -444,6 +777,8 @@ async function fetchTinkoffQuotes(requestedTicker: string = 'SVZ6') {
     ),
     fetchYahooSeries('DX-Y.NYB'),
     fetchIntradayCrossAssetPulse(),
+    fetchTinkoffLastTrades(targetInstr.uid, targetInstr.ticker, 44.5),
+    fetchMoexOpenInterestAndFutoi(targetInstr.ticker),
   ]);
 
   let quotesMap: Record<string, any> = {};
@@ -556,6 +891,8 @@ async function fetchTinkoffQuotes(requestedTicker: string = 'SVZ6') {
       }
     : undefined;
 
+  const ofi = computeOrderFlowImbalance(targetInstr.ticker, resolvedOrderBook);
+
   return {
     success: true,
     provider: usedLiveTbank
@@ -567,6 +904,9 @@ async function fetchTinkoffQuotes(requestedTicker: string = 'SVZ6') {
     spotXag: quotesMap['XAG'] || { ticker: 'XAG', price: 44.12, unit: 'USD/oz' },
     dxyQuote,
     macroPulse,
+    tradeFlow: tradeFlowInitial,
+    ofi,
+    moexPositioning,
     orderBook: resolvedOrderBook,
   };
 }
@@ -783,7 +1123,9 @@ async function fetchYahooSilverCandlesFallback(
   isRubContract: boolean
 ): Promise<MoexCandle[]> {
   const yahooInterval =
-    intervalStr === 'CANDLE_INTERVAL_5_MIN'
+    intervalStr === 'CANDLE_INTERVAL_1_MIN'
+      ? '1m'
+      : intervalStr === 'CANDLE_INTERVAL_5_MIN'
       ? '5m'
       : intervalStr === 'CANDLE_INTERVAL_15_MIN'
       ? '15m'
@@ -791,7 +1133,9 @@ async function fetchYahooSilverCandlesFallback(
       ? '1h'
       : '1d';
   const yahooRange =
-    yahooInterval === '5m'
+    yahooInterval === '1m'
+      ? '1d'
+      : yahooInterval === '5m'
       ? '5d'
       : yahooInterval === '15m'
       ? '5d'
@@ -1105,7 +1449,9 @@ app.get('/api/candles', async (req: Request, res: Response) => {
   try {
     let candles: MoexCandle[] = [];
     let provider = 'T-Bank Open API';
-    if (timeframe === '5m') {
+    if (timeframe === '1m') {
+      candles = await fetchTinkoffIntradayCandles('CANDLE_INTERVAL_1_MIN', 1, targetInstr.uid, isRub);
+    } else if (timeframe === '5m') {
       candles = await fetchTinkoffIntradayCandles('CANDLE_INTERVAL_5_MIN', 2, targetInstr.uid, isRub);
     } else if (timeframe === '15m') {
       candles = await fetchTinkoffIntradayCandles('CANDLE_INTERVAL_15_MIN', 5, targetInstr.uid, isRub);
@@ -1137,7 +1483,9 @@ app.get('/api/candles', async (req: Request, res: Response) => {
     });
   } catch {
     const fallbackCandles = await fetchYahooSilverCandlesFallback(
-      timeframe === '5m'
+      timeframe === '1m'
+        ? 'CANDLE_INTERVAL_1_MIN'
+        : timeframe === '5m'
         ? 'CANDLE_INTERVAL_5_MIN'
         : timeframe === '15m'
         ? 'CANDLE_INTERVAL_15_MIN'

@@ -333,6 +333,7 @@ export const PriceChart: React.FC<PriceChartProps> = ({
 
   // Timeframe configuration
   const intervals: Array<{ id: CandleInterval; label: string; desc: string }> = [
+    { id: '1m', label: '1 мин', desc: '1-минутные скальпинговые свечи' },
     { id: '5m', label: '5 мин', desc: '5-минутные свечи' },
     { id: '15m', label: '15 мин', desc: '15-минутные свечи' },
     { id: '1h', label: '1 час', desc: 'Часовые свечи' },
